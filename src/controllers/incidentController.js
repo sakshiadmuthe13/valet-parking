@@ -1,5 +1,18 @@
 const supabase = require("../config/supabase");
-const { getAreaScope } = require("../utils/areaScope");
+const { getAreaScope, getValetAssignmentScope, sessionInValetScope } = require("../utils/areaScope");
+const { notifyIncidentCreated } = require("../services/inAppNotificationService");
+
+const valetCanAccessSessionId = async (user, sessionId) => {
+  const scope = await getValetAssignmentScope(user);
+  if (!sessionId || !scope.floorIds.length) return false;
+  const { data: session, error } = await supabase
+    .from("parking_sessions")
+    .select("id, status, parking_slot, parking_position_id, valet_id")
+    .eq("id", sessionId)
+    .maybeSingle();
+  if (error) throw error;
+  return sessionInValetScope(session, scope);
+};
 
 const createIncident = async (req, res) => {
   try {
@@ -31,10 +44,17 @@ const createIncident = async (req, res) => {
       });
     }
 
+    if (["valet", "valet_attendant"].includes(req.user?.role) && !parking_session_id) {
+      return res.status(400).json({
+        success: false,
+        message: "Select a parking session assigned to your floor before reporting an incident."
+      });
+    }
+
     if (parking_session_id) {
       const { data: session, error: sessionError } = await supabase
         .from("parking_sessions")
-        .select("id")
+        .select("id, status, parking_slot, parking_position_id, valet_id")
         .eq("id", parking_session_id)
         .single();
 
@@ -43,6 +63,10 @@ const createIncident = async (req, res) => {
           success: false,
           message: "Parking session not found."
         });
+      }
+      if (["valet", "valet_attendant"].includes(req.user?.role) &&
+          !(await valetCanAccessSessionId(req.user, parking_session_id))) {
+        return res.status(403).json({ success: false, message: "This session is outside the floor assigned to you." });
       }
     }
 
@@ -72,32 +96,7 @@ const createIncident = async (req, res) => {
       });
     }
 
-    const { data: admins, error: adminError } = await supabase
-      .from("users")
-      .select("id, role")
-      .in("role", ["parking_admin", "super_admin"]);
-
-    if (adminError) {
-      console.error("Get admin users error:", adminError);
-    } else if (admins?.length) {
-      const notifications = admins.map(admin => ({
-        parking_session_id: parking_session_id || null,
-        recipient_type: admin.role,
-        recipient_id: admin.id,
-        message: `New ${incident_type.replace("_", " ")} incident reported: ${description.trim()}`,
-        channel: "in_app",
-        status: "sent",
-        sent_at: new Date().toISOString()
-      }));
-
-      const { error: notificationError } = await supabase
-        .from("notifications")
-        .insert(notifications);
-
-      if (notificationError) {
-        console.error("Incident notification error:", notificationError);
-      }
-    }
+    await notifyIncidentCreated(incident, req.user);
 
     return res.status(201).json({
       success: true,
@@ -140,6 +139,9 @@ const getIncidents = async (req, res) => {
           id,
           ticket_code,
           parking_slot,
+          parking_position_id,
+          valet_id,
+          status,
           checked_in_at,
           vehicle:vehicles (
             id,
@@ -237,7 +239,17 @@ const getIncidents = async (req, res) => {
       };
     });
 
-    if (req.user?.role === "manager" || req.user?.role === "parking_admin") {
+    if (["valet", "valet_attendant"].includes(req.user?.role)) {
+      const scope = await getValetAssignmentScope(req.user);
+      const visible = [];
+      for (const incident of incidents) {
+        if (!scope.floorIds.length) continue;
+        if (incident.session) {
+          if (await sessionInValetScope(incident.session, scope)) visible.push(incident);
+        }
+      }
+      incidents = visible;
+    } else if (req.user?.role === "manager" || req.user?.role === "parking_admin") {
       const scope = await getAreaScope(req.user);
       incidents = incidents.filter((inc) => scope.buildingIds && scope.buildingIds.includes(inc.hotel_id));
     } else if (hotelId && hotelId !== "all") {
@@ -274,6 +286,7 @@ const getIncidentById = async (req, res) => {
         status,
         resolved_at,
         created_at,
+        parking_session:parking_sessions ( id, status, parking_slot, parking_position_id, valet_id ),
         employee:employees(
           id,
           name,
@@ -289,6 +302,15 @@ const getIncidentById = async (req, res) => {
         success: false,
         message: "Incident not found."
       });
+    }
+
+    if (["valet", "valet_attendant"].includes(req.user?.role)) {
+      if (incident.parking_session_id && !(await valetCanAccessSessionId(req.user, incident.parking_session_id))) {
+        return res.status(404).json({ success: false, message: "Incident not found." });
+      }
+      if (!incident.parking_session_id) {
+        return res.status(404).json({ success: false, message: "Incident not found." });
+      }
     }
 
     return res.status(200).json({
@@ -406,6 +428,11 @@ const updateIncidentStatus = async (req, res) => {
 const getIncidentsByParkingSession = async (req, res) => {
   try {
     const { parking_session_id } = req.params;
+
+    if (["valet", "valet_attendant"].includes(req.user?.role) &&
+        !(await valetCanAccessSessionId(req.user, parking_session_id))) {
+      return res.status(404).json({ success: false, message: "Session not found in your assigned floor." });
+    }
 
     const { data: incidents, error } = await supabase
       .from("incidents")
